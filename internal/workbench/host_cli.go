@@ -320,6 +320,7 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		}
 	}
 	if in.TTY {
+		s.terminals.setLimit(s.maxTerminals())
 		if err := s.terminals.canStart(); err != nil {
 			return nil, err
 		}
@@ -480,6 +481,20 @@ func (s *Server) autoDismissHostTerminals() bool {
 	return s.preferences.AutoDismissHostTerminals
 }
 
+// closeHostTerminalsOnDisconnect is read when the host CLI disconnects, so the
+// current preference applies to interactive sessions that were already running.
+func (s *Server) closeHostTerminalsOnDisconnect() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.preferences.CloseHostTerminalsOnDisconnect
+}
+
+func (s *Server) maxTerminals() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return effectiveTerminalLimit(s.preferences)
+}
+
 func hostCLISize(cols, rows uint16) bool { return cols > 1 && cols < 600 && rows > 1 && rows < 400 }
 
 func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIRequest) error {
@@ -490,7 +505,9 @@ func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIReque
 		return err
 	}
 	if p.session != nil {
-		return serveHostCLITerminal(ctx, c, p.session, in.CloseOnDisconnect)
+		return serveHostCLITerminalPolicy(ctx, c, p.session, func() bool {
+			return in.CloseOnDisconnect || s.closeHostTerminalsOnDisconnect()
+		})
 	}
 	cmd, stdin, use := p.cmd, p.stdin, p.use
 	defer s.releaseCLIProcess(use)
@@ -556,20 +573,22 @@ func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIReque
 }
 
 func serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSession, closeOnDisconnect bool) error {
+	return serveHostCLITerminalPolicy(ctx, c, t, func() bool { return closeOnDisconnect })
+}
+
+func serveHostCLITerminalPolicy(ctx context.Context, c *hostCLIConn, t *terminalSession, closeOnDisconnect func() bool) error {
 	defer func() { t.mu.Lock(); t.hostInput = false; t.mu.Unlock() }()
 	// keep marks a detach the server chose while the client was still there;
 	// its session stays available to the workbench as the error message says.
 	keep := false
-	if closeOnDisconnect {
-		// This client owns the PTY it started. Stopping it leaves the session
-		// listed with its output history, and touches no other terminal. After
-		// the guest has exited this is a no-op.
-		defer func() {
-			if !keep {
-				t.stopPTY()
-			}
-		}()
-	}
+	// When enabled (via flag or global preference), this client owns the PTY it
+	// started. Stopping it leaves the session listed with its output history,
+	// and touches no other terminal. After the guest has exited this is a no-op.
+	defer func() {
+		if !keep && closeOnDisconnect != nil && closeOnDisconnect() {
+			t.stopPTY()
+		}
+	}()
 	sub := t.subscribe()
 	defer sub.Close()
 	if err := c.event(hostCLIEvent{Type: "terminal"}); err != nil {
